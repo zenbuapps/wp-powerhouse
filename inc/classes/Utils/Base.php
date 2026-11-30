@@ -119,15 +119,16 @@ abstract class Base {
 			'batch_size'   => 100,  // 每批次處理的項目數量
 			'pause_ms'     => 750, // 每批次之間暫停的毫秒數
 			'flush_cache'  => true, // 每批次後是否清除 WordPress 快取
-			'memory_limit' => '128M', // 記憶體限制
+			'memory_limit' => '128M', // 記憶體上限下限：目前上限較低時才拉高到此值，絕不往下調
 		];
 		// 記住原本的記憶體限制
-		$original_limit = ini_get('memory_limit') ?: '128M';
+		$original_limit = (string) ini_get('memory_limit');
 
-		ini_set('memory_limit', (string) ($options['memory_limit'] ?? '128M')); // phpcs:ignore
+		// ⚠️ 只往上調、不往下調：舊版預設把上限「設成」128M，呼叫端程序原本若是 2048M
+		// 反而被壓到 128M，長時間累積記憶體的 cron（例如每日扣點）會在跨過 128MB 時 Fatal
+		$raised = self::maybe_raise_memory_limit( (string) ( $options['memory_limit'] ?? $default_options['memory_limit'] ) );
 
 		try {
-
 			// 合併選項
 			$options = \wp_parse_args( $options, $default_options );
 
@@ -169,14 +170,41 @@ abstract class Base {
 					}
 				}
 			}
-			// 恢復原本的記憶體限制
-			ini_set('memory_limit', $original_limit); // phpcs:ignore
-
 			return $result;
-		} catch (\Throwable $th) {
-			ini_set('memory_limit', $original_limit); // phpcs:ignore
-			throw $th;
+		} finally {
+			// 有調過才恢復原本的記憶體限制
+			if ( $raised ) {
+				ini_set('memory_limit', $original_limit); // phpcs:ignore
+			}
 		}
+	}
+
+	/**
+	 * 只在「要求的上限」比目前上限高時才調整 memory_limit
+	 *
+	 * @param string $requested 要求的上限（例如 '512M'、'-1'），空字串表示不調整
+	 * @return bool 是否有實際調整
+	 */
+	public static function maybe_raise_memory_limit( string $requested ): bool {
+		if ( '' === $requested ) {
+			return false;
+		}
+
+		$current = (string) ini_get('memory_limit');
+
+		// 目前已無上限：任何數值都只會變小
+		if ( '-1' === $current ) {
+			return false;
+		}
+
+		$current_bytes   = \wp_convert_hr_to_bytes( $current );
+		$requested_bytes = '-1' === $requested ? PHP_INT_MAX : \wp_convert_hr_to_bytes( $requested );
+
+		if ( $requested_bytes <= $current_bytes ) {
+			return false;
+		}
+
+		return false !== ini_set('memory_limit', $requested); // phpcs:ignore
 	}
 
 	/**
