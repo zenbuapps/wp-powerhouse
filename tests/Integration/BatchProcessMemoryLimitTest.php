@@ -133,4 +133,44 @@ class BatchProcessMemoryLimitTest extends TestCase {
 
 		$this->assertSame( '256M', ini_get( 'memory_limit' ) );
 	}
+	/**
+	 * callback 自己把上限拉得更高時（例如 wp_raise_memory_limit），結束後不得覆蓋回原值
+	 *
+	 * @test
+	 * @group edge
+	 */
+	public function callback自行調高上限時_結束後尊重callback的設定(): void {
+		ini_set( 'memory_limit', '256M' ); // phpcs:ignore
+
+		Base::batch_process(
+			[ 1 ],
+			static function () {
+				ini_set( 'memory_limit', '2048M' ); // phpcs:ignore
+				return true;
+			},
+			[ 'memory_limit' => '1024M' ]
+		);
+
+		$this->assertSame( '2048M', ini_get( 'memory_limit' ) );
+	}
+
+	/**
+	 * @test
+	 * @group edge
+	 */
+	public function maybe_raise_memory_limit_回傳值反映是否實際調整(): void {
+		ini_set( 'memory_limit', '256M' ); // phpcs:ignore
+
+		$this->assertFalse( Base::maybe_raise_memory_limit( '' ), '空字串不調整' );
+		$this->assertFalse( Base::maybe_raise_memory_limit( '128M' ), '較小值不調整' );
+		$this->assertFalse( Base::maybe_raise_memory_limit( '256M' ), '相同值不調整' );
+		$this->assertSame( '256M', ini_get( 'memory_limit' ) );
+
+		$this->assertTrue( Base::maybe_raise_memory_limit( '512M' ) );
+		$this->assertSame( '512M', ini_get( 'memory_limit' ) );
+
+		$this->assertTrue( Base::maybe_raise_memory_limit( '-1' ), '-1 視為最大' );
+		$this->assertSame( '-1', ini_get( 'memory_limit' ) );
+		$this->assertFalse( Base::maybe_raise_memory_limit( '4096M' ), '已無上限時不調整' );
+	}
 }

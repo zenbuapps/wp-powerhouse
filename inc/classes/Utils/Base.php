@@ -126,7 +126,8 @@ abstract class Base {
 
 		// ⚠️ 只往上調、不往下調：舊版預設把上限「設成」128M，呼叫端程序原本若是 2048M
 		// 反而被壓到 128M，長時間累積記憶體的 cron（例如每日扣點）會在跨過 128MB 時 Fatal
-		$raised = self::maybe_raise_memory_limit( (string) ( $options['memory_limit'] ?? $default_options['memory_limit'] ) );
+		$requested_limit = (string) ( $options['memory_limit'] ?? $default_options['memory_limit'] );
+		$raised          = self::maybe_raise_memory_limit( $requested_limit );
 
 		try {
 			// 合併選項
@@ -172,8 +173,9 @@ abstract class Base {
 			}
 			return $result;
 		} finally {
-			// 有調過才恢復原本的記憶體限制
-			if ( $raised ) {
+			// 有調過才恢復原本的記憶體限制；若 callback 執行期間又自行改過上限（例如
+			// wp_raise_memory_limit() 拉得更高），尊重它的決定，不把上限覆蓋回去
+			if ( $raised && (string) ini_get('memory_limit') === $requested_limit ) {
 				ini_set('memory_limit', $original_limit); // phpcs:ignore
 			}
 		}
@@ -192,8 +194,15 @@ abstract class Base {
 
 		$current = (string) ini_get('memory_limit');
 
-		// 目前已無上限：任何數值都只會變小
-		if ( '-1' === $current ) {
+		// 讀不到目前上限（理論上不會發生）時不動它，避免之後無法恢復；
+		// 目前已無上限（-1）時，任何數值都只會變小
+		if ( '' === $current || '-1' === $current ) {
+			return false;
+		}
+
+		// wp_convert_hr_to_bytes() 定義在 wp-includes/load.php，WP 啟動早期即載入；
+		// 保險起見仍提供後備，避免在極早期（例如 mu-plugin）被呼叫時 Fatal
+		if ( ! \function_exists( 'wp_convert_hr_to_bytes' ) ) {
 			return false;
 		}
 
