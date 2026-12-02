@@ -110,7 +110,8 @@ abstract class Base {
 	 *  pause_ms?: int,
 	 *  flush_cache?: bool,
 	 *  memory_limit?: string,
-	 * }    $options 設定選項
+	 * }    $options 設定選項；memory_limit 是「下限」：目前上限較低時才暫時拉高、結束後恢復，
+	 *      絕不往下調，目前為 -1（無上限）時不動
 	 * @return array<string, mixed> 處理結果統計
 	 * @throws \Throwable 如果處理過程中發生錯誤，則拋出 \Throwable 異常
 	 */
@@ -119,15 +120,17 @@ abstract class Base {
 			'batch_size'   => 100,  // 每批次處理的項目數量
 			'pause_ms'     => 750, // 每批次之間暫停的毫秒數
 			'flush_cache'  => true, // 每批次後是否清除 WordPress 快取
-			'memory_limit' => '128M', // 記憶體限制
+			'memory_limit' => '128M', // 記憶體上限下限：目前上限較低時才拉高到此值，絕不往下調
 		];
 		// 記住原本的記憶體限制
-		$original_limit = ini_get('memory_limit') ?: '128M';
+		$original_limit = (string) ini_get('memory_limit');
 
-		ini_set('memory_limit', (string) ($options['memory_limit'] ?? '128M')); // phpcs:ignore
+		// ⚠️ 只往上調、不往下調：舊版預設把上限「設成」128M，呼叫端程序原本若是 2048M
+		// 反而被壓到 128M，長時間累積記憶體的 cron（例如每日扣點）會在跨過 128MB 時 Fatal
+		$requested_limit = (string) ( $options['memory_limit'] ?? $default_options['memory_limit'] );
+		$raised          = self::maybe_raise_memory_limit( $requested_limit );
 
 		try {
-
 			// 合併選項
 			$options = \wp_parse_args( $options, $default_options );
 
@@ -169,14 +172,53 @@ abstract class Base {
 					}
 				}
 			}
-			// 恢復原本的記憶體限制
-			ini_set('memory_limit', $original_limit); // phpcs:ignore
-
 			return $result;
-		} catch (\Throwable $th) {
-			ini_set('memory_limit', $original_limit); // phpcs:ignore
-			throw $th;
+		} finally {
+			// 有調過才恢復原本的記憶體限制；若 callback 執行期間又自行改過上限（例如
+			// wp_raise_memory_limit() 拉得更高），尊重它的決定，不把上限覆蓋回去
+			if ( $raised && (string) ini_get('memory_limit') === $requested_limit ) {
+				// 目前用量已超過原上限時，PHP 8 會拒絕調降並噴 E_WARNING（可能被錯誤處理器
+				// 轉成例外）；此時維持較高上限，只會更寬鬆
+				if ( memory_get_usage( true ) < \wp_convert_hr_to_bytes( $original_limit ) ) {
+					ini_set('memory_limit', $original_limit); // phpcs:ignore
+				}
+			}
 		}
+	}
+
+	/**
+	 * 只在「要求的上限」比目前上限高時才調整 memory_limit
+	 *
+	 * @param string $requested 要求的上限（例如 '512M'、'-1'），空字串表示不調整
+	 * @return bool 是否有實際調整
+	 */
+	public static function maybe_raise_memory_limit( string $requested ): bool {
+		if ( '' === $requested ) {
+			return false;
+		}
+
+		$current = (string) ini_get('memory_limit');
+
+		// 讀不到目前上限（理論上不會發生）時不動它，避免之後無法恢復；
+		// 目前已無上限（-1）時，任何數值都只會變小
+		if ( '' === $current || '-1' === $current ) {
+			return false;
+		}
+
+		// wp_convert_hr_to_bytes() 定義在 wp-includes/load.php，WP 啟動早期即載入；
+		// 保險起見仍提供後備，避免在極早期（例如 mu-plugin）被呼叫時 Fatal
+		if ( ! \function_exists( 'wp_convert_hr_to_bytes' ) ) {
+			return false;
+		}
+
+		$current_bytes   = \wp_convert_hr_to_bytes( $current );
+		$requested_bytes = '-1' === $requested ? PHP_INT_MAX : \wp_convert_hr_to_bytes( $requested );
+
+		if ( $requested_bytes <= $current_bytes ) {
+			return false;
+		}
+
+		return false !== ini_set('memory_limit', $requested); // phpcs:ignore
 	}
 
 	/**
