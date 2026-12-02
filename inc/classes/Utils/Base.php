@@ -110,7 +110,8 @@ abstract class Base {
 	 *  pause_ms?: int,
 	 *  flush_cache?: bool,
 	 *  memory_limit?: string,
-	 * }    $options 設定選項
+	 * }    $options 設定選項；memory_limit 是「下限」：目前上限較低時才暫時拉高、結束後恢復，
+	 *      絕不往下調，目前為 -1（無上限）時不動
 	 * @return array<string, mixed> 處理結果統計
 	 * @throws \Throwable 如果處理過程中發生錯誤，則拋出 \Throwable 異常
 	 */
