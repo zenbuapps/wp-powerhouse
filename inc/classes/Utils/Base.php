@@ -176,7 +176,11 @@ abstract class Base {
 			// 有調過才恢復原本的記憶體限制；若 callback 執行期間又自行改過上限（例如
 			// wp_raise_memory_limit() 拉得更高），尊重它的決定，不把上限覆蓋回去
 			if ( $raised && (string) ini_get('memory_limit') === $requested_limit ) {
-				ini_set('memory_limit', $original_limit); // phpcs:ignore
+				// 目前用量已超過原上限時，PHP 8 會拒絕調降並噴 E_WARNING（可能被錯誤處理器
+				// 轉成例外）；此時維持較高上限，只會更寬鬆
+				if ( memory_get_usage( true ) < \wp_convert_hr_to_bytes( $original_limit ) ) {
+					ini_set('memory_limit', $original_limit); // phpcs:ignore
+				}
 			}
 		}
 	}

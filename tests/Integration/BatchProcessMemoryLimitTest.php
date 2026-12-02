@@ -155,6 +155,31 @@ class BatchProcessMemoryLimitTest extends TestCase {
 	}
 
 	/**
+	 * 結束時用量已超過原上限：調降會被 PHP 拒絕並噴 E_WARNING，應維持較高上限而不是噴錯
+	 *
+	 * @test
+	 * @group edge
+	 */
+	public function 結束時用量已超過原上限_不恢復也不噴警告(): void {
+		$base = (int) ceil( memory_get_usage( true ) / 1048576 );
+		$low  = ( $base + 8 ) . 'M';
+		ini_set( 'memory_limit', $low ); // phpcs:ignore
+
+		$hog = '';
+		Base::batch_process(
+			[ 1 ],
+			static function () use ( &$hog ) {
+				$hog = str_repeat( 'x', 32 * 1024 * 1024 ); // 留到 batch_process 結束後仍佔用
+				return true;
+			},
+			[ 'memory_limit' => '1024M' ]
+		);
+
+		$this->assertSame( '1024M', ini_get( 'memory_limit' ), '用量超過原上限時維持較高上限' );
+		$hog = '';
+	}
+
+	/**
 	 * @test
 	 * @group edge
 	 */
