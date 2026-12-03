@@ -195,8 +195,9 @@ final class V2Api extends ApiBase {
 	 * @return \WP_REST_Response 返回包含操作結果的REST響應對象。成功時返回用戶資料，失敗時返回錯誤訊息。
 	 */
 	public function post_lc_invalidate_callback( \WP_REST_Request $request ): \WP_REST_Response {
-		$body_params  = $request->get_json_params();
-		$product_slug = $body_params['product_slug'];
+		// 匿名端點：body 不是 JSON 物件、product_slug 不是字串時，避免 PHP warning / TypeError，一律當成沒帶
+		$body_params  = (array) $request->get_json_params();
+		$product_slug = \is_string( $body_params['product_slug'] ?? null ) ? $body_params['product_slug'] : '';
 		if ( ! $product_slug ) {
 			return new \WP_REST_Response(
 				[

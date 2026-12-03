@@ -226,52 +226,31 @@ class LicenseCodeTest extends TestCase {
 	 * @test
 	 * @group error
 	 *
-	 * 注意：JsAesPhp::decrypt() 對無效輸入會拋出 Error 而非 Exception
-	 * Base::decode() 內部的 catch 只捕獲 \Exception，所以 Error 會向上拋出
-	 * 這是目前 powerhouse 實作的已知行為，測試在此驗證此行為
+	 * JsAesPhp::decrypt() 對無效輸入丟的是 \Error（不是 \Exception）；decode() 必須接住並回傳 false，
+	 * 否則在 plugins_loaded 呼叫 ia() 時，一個損壞的 transient 就會讓整站 fatal（issue #17 一併修正）
 	 */
-	public function decode_損壞字串_JsAesPhp_會拋出_Error(): void {
-		$corrupted = 'this-is-not-valid-encrypted-data-@#$%';
+	public function decode_損壞字串回傳_false_不拋出(): void {
+		$this->assertFalse( LCBase::decode( 'this-is-not-valid-encrypted-data-@#$%' ) );
+	}
 
-		$this->expectException( \Error::class );
-		LCBase::decode( $corrupted );
+	/**
+	 * @test
+	 * @group error
+	 */
+	public function decode_空字串回傳_false_不拋出(): void {
+		$this->assertFalse( LCBase::decode( '' ) );
 	}
 
 	/**
 	 * @test
 	 * @group error
 	 *
-	 * 注意：JsAesPhp::decrypt() 對空字串輸入會拋出 Error
+	 * 損壞的 transient 不是 CloudServer 的判定 → 當成快取不存在；本站沒有已存的碼 → 未授權
 	 */
-	public function decode_空字串_JsAesPhp_會拋出_Error(): void {
-		$this->expectException( \Error::class );
-		LCBase::decode( '' );
-	}
-
-	/**
-	 * @test
-	 * @group error
-	 *
-	 * 注意：損壞的 transient 在 ia() 中解密會因 JsAesPhp 拋出 Error
-	 * 因為 Base::decode() 的 catch 只捕獲 \Exception 而非 \Error
-	 * ia() 最終會因為 decode() 拋出而回傳 false（外層邏輯捕獲）
-	 * 或者直接拋出 Error；此測試驗證 ia() 對損壞 transient 的處理
-	 */
-	public function ia_transient_被損壞時的行為(): void {
-		// 直接設定一個損壞的 transient
+	public function ia_transient_被損壞且沒有已存的碼時回傳_false(): void {
 		\set_transient( 'lc_' . self::TEST_PRODUCT_SLUG, 'corrupted-data', HOUR_IN_SECONDS );
 
-		// ia() 讀取到非 false 的 transient 值後會呼叫 decode()
-		// decode() 內部的 JsAesPhp::decrypt() 對 'corrupted-data' 會拋出 Error
-		// 這是 JsAesPhp 的已知行為：對無效 base64/JSON 輸入拋出 Error
-		try {
-			$result = LCBase::ia( self::TEST_PRODUCT_SLUG );
-			// 如果沒有拋出（未來版本可能修正），確認回傳 false
-			$this->assertFalse( $result, '損壞的 transient 應導致 ia() 回傳 false' );
-		} catch ( \Error $e ) {
-			// JsAesPhp 拋出 Error 是當前已知行為，test pass
-			$this->assertStringContainsString( 'Invalid', $e->getMessage(), 'Error 訊息應包含 Invalid' );
-		}
+		$this->assertFalse( LCBase::ia( self::TEST_PRODUCT_SLUG ) );
 	}
 
 	// ========== 🔀 邊緣案例（Edge Cases）==========

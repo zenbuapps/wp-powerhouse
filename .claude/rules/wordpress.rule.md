@@ -42,6 +42,11 @@ globs: "**/*.php"
 - `Domains\LC\Utils\Base` — 驗證邏輯
 - 所有 Power 外掛透過 `powerhouse_product_infos` filter 註冊產品
 - LC array 存在 wp_options，Bootstrap 啟動時驗證
+- 🔴 **授權伺服器沒有明確判定，就不可讓已啟用的授權掉線（fail-open）**：快取（`lc_{slug}` transient）不存在／損壞時，
+  `ia()` 依「有已存的碼、且 `powerhouse_license_codes_unauthorized` 沒有這組碼的紀錄」沿用已啟用（issue #17：依賴外掛在
+  plugins_loaded:10 就呼叫 `ia()`，早於 priority 999 的 `check_lc_array`）；連線失敗、逾時、5xx、429、非 JSON 或帶 `code` 的 401、
+  格式不對的 200 一律當暫時性錯誤。只有 CloudServer 的 JSON 401 判定（`{ message[, reason] }`）或帶相符授權碼的 `lc/invalidate`
+  才能刪碼／標記未授權。系統檢查以 `powerhouse_lc_check_lock_{slug}`（INSERT IGNORE 鎖）防 stampede
 
 ## Settings
 - Option key: `powerhouse_settings`

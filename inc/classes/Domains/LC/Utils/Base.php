@@ -71,6 +71,31 @@ class Base {
 	];
 
 	/**
+	 * 系統檢查（快取過期後重打 activate）的鎖，option name 前綴（後面接 product_slug）
+	 *
+	 * 快取過期時，同時進來的多個請求都看不到快取；沒有鎖的話每個請求都會各自打一次授權 API（stampede）。
+	 * 鎖用 INSERT IGNORE 寫進 options 表（與 WP_Upgrader::create_lock 同一個做法），不經過 object cache，
+	 * 確保同一時間只有一個請求能拿到鎖
+	 */
+	const CHECK_LOCK_PREFIX = 'powerhouse_lc_check_lock_';
+
+	/**
+	 * 鎖的有效秒數：比授權 API 的逾時（30 秒，見 Api\Base）長，
+	 * 拿到鎖的請求意外中斷、沒有釋放時，過了這段時間別的請求可以接手
+	 */
+	const CHECK_LOCK_TTL = 60;
+
+	/**
+	 * 匿名的 lc/invalidate 在「沒帶 code／code 不符／本站沒有碼」時只清快取，
+	 * 這個 transient 存在期間不再清（每個產品最多每 UNVERIFIED_INVALIDATE_INTERVAL 秒清一次），
+	 * 避免被反覆呼叫、每次都讓本站重打一次授權 API
+	 */
+	const UNVERIFIED_INVALIDATE_THROTTLE_PREFIX = 'powerhouse_lc_invalidate_throttle_';
+
+	/** 匿名 lc/invalidate（未以授權碼驗證）清快取的最短間隔（秒） */
+	const UNVERIFIED_INVALIDATE_INTERVAL = 60;
+
+	/**
 	 * 取得所有 licenseCode 的 array
 	 * 發起檢查
 	 *
@@ -102,8 +127,11 @@ class Base {
 			if (false !== $lc) {
 				$decoded = self::decode( (string) $lc);
 				// 如果 transient 存在，則直接新增到 $lc_array
-				$lc_array[] = $decoded;
-				continue;
+				if (is_array($decoded)) {
+					$lc_array[] = $decoded;
+					continue;
+				}
+				// 解不開（例如加密金鑰改變、資料損毀）不是 CloudServer 的判定，當成快取不存在，往下重新檢查
 			}
 
 			$default_lc = self::get_default_lc($product_slug, $product_name, $product_info);
@@ -114,52 +142,195 @@ class Base {
 				continue;
 			}
 
+			// 別的請求正在重新檢查同一個產品（stampede 防護）：不再打 API，沿用上一次的狀態（見 get_last_known_lc()）
+			if (!self::acquire_check_lock($product_slug)) {
+				$lc_array[] = self::get_last_known_lc($default_lc, (string) $saved_code);
+				continue;
+			}
+
 			// 如果 transient 不存在|過期，且 saved_code 存在，則重新發 API 獲取
 			try {
-				$response = self::activate( (string) $saved_code, $product_slug, true);
-			} catch (\Throwable $th) {
-				// 上一次 CloudServer 已判定未授權（保留碼）→ 暫時性錯誤不可把它變成已啟用，維持未授權、6 小時後再檢查
-				$unauthorized_reason = self::get_unauthorized_reason($product_slug, (string) $saved_code);
-				if (null !== $unauthorized_reason) {
-					$lc_array[] = self::set_unauthorized_lc_transient($default_lc, (string) $saved_code, $unauthorized_reason);
-					continue;
-				}
-
-				// 如果 API 啟用請求有問題，維持啟用狀態
-				$default_lc['code']        = $saved_code;
-				$default_lc['post_status'] = 'activated';
-				$lc_array[]                = $default_lc;
-				// 失敗的話，就先暫存一個預設啟用值，等於說跳過這次，下次到期再檢查
-				self::set_lc_transient($default_lc);
-				// 失敗不清除原本的 saved_code
-				// self::delete_lc_transient($product_slug);
-				continue;
+				$lc_array[] = self::check_saved_code($default_lc, (string) $saved_code);
+			} finally {
+				self::release_check_lock($product_slug);
 			}
-
-			// 如果啟用回得是 401 ，則使用預設的狀態
-			if ( \is_wp_error( $response ) ) {
-				// 授權碼過期／停用：碼仍是本站的，保留碼、標記未授權，恢復後自動回來
-				$reason = self::get_error_reason($response);
-				if (isset(self::RETAINED_REASONS[ $reason ])) {
-					$lc_array[] = self::set_unauthorized_lc_transient($default_lc, (string) $saved_code, $reason);
-					continue;
-				}
-
-				// 碼不存在、產品不符、請求無效、已綁定其他網域，或舊版 CloudServer 沒帶 reason → 照舊刪除授權碼
-				self::delete_lc_transient($product_slug);
-				$lc_array[] = $default_lc;
-				continue;
-			}
-
-			// 不是 \WP_Error, 也沒有 throw，那就是 200
-			// 不需要 set_lc_transient，因為 activate 裡面已經有做了
-			$lc_array[] = $response;
 		}
 
 		/**
 		 * @var array<array{code: string, post_status: string, expire_date: string, type: string, product_slug: string, product_name: string, unauthorized_reason?: string}> $lc_array
 		 */
 		return $lc_array;
+	}
+
+	/**
+	 * 快取不存在時，以已存的授權碼重新打 activate（系統檢查），依結果寫入快取並回傳授權狀態
+	 *
+	 * 呼叫端必須已拿到 acquire_check_lock()
+	 *
+	 * - 200 → 已啟用（activate 內已寫快取）
+	 * - CloudServer 的授權判定（401 + JSON body、沒有 code）→ 依 reason 保留碼（status_*）或刪碼
+	 * - 其他（連線失敗、逾時、5xx、429、非 JSON、WP 認證錯誤…）→ 不是授權判定，維持現狀（fail-open）
+	 *
+	 * @param array{code: string, post_status: string, expire_date: string, type: string, product_slug: string, product_name: string} $default_lc 預設 lc，見 get_default_lc()
+	 * @param string                                                                                                                  $saved_code 已存的授權碼
+	 * @return array{code: string, post_status: string, expire_date: string, type: string, product_slug: string, product_name: string, unauthorized_reason?: string}|array{id: int, post_status: string, code: string, type: string, expire_date: int, domain: string, product_id: int, product_slug: string, product_name: string}|array{code: string, message: string, data: array{status: int}} 授權狀態（200 時為 activate() 的回傳）
+	 */
+	private static function check_saved_code( array $default_lc, string $saved_code ): array {
+		$product_slug = $default_lc['product_slug'];
+		try {
+			$response = self::activate( $saved_code, $product_slug, true);
+		} catch (\Throwable $th) {
+			// 上一次 CloudServer 已判定未授權（保留碼）→ 暫時性錯誤不可把它變成已啟用，維持未授權、6 小時後再檢查
+			$unauthorized_reason = self::get_unauthorized_reason($product_slug, $saved_code);
+			if (null !== $unauthorized_reason) {
+				return self::set_unauthorized_lc_transient($default_lc, $saved_code, $unauthorized_reason);
+			}
+
+			// 如果 API 啟用請求有問題，維持啟用狀態
+			$default_lc['code']        = $saved_code;
+			$default_lc['post_status'] = 'activated';
+			// 失敗的話，就先暫存一個預設啟用值，等於說跳過這次，下次到期再檢查
+			self::set_lc_transient($default_lc);
+			// 失敗不清除原本的 saved_code
+			return $default_lc;
+		}
+
+		// 如果啟用回得是 401 ，則使用預設的狀態
+		if ( \is_wp_error( $response ) ) {
+			// 授權碼過期／停用：碼仍是本站的，保留碼、標記未授權，恢復後自動回來
+			$reason = self::get_error_reason($response);
+			if (isset(self::RETAINED_REASONS[ $reason ])) {
+				return self::set_unauthorized_lc_transient($default_lc, $saved_code, $reason);
+			}
+
+			// 碼不存在、產品不符、請求無效、已綁定其他網域，或舊版 CloudServer 沒帶 reason → 照舊刪除授權碼
+			self::delete_lc_transient($product_slug);
+			return $default_lc;
+		}
+
+		// 不是 \WP_Error, 也沒有 throw，那就是 200
+		// 不需要 set_lc_transient，因為 activate 裡面已經有做了
+		return $response;
+	}
+
+	/**
+	 * 快取不存在時，沿用「上一次已知」的授權狀態（不打 API、不寫快取）
+	 *
+	 * 快取（transient）只是 CloudServer 判定結果的暫存，過期、被清除、被 object cache 淘汰都不代表授權有變。
+	 * 本站還存著授權碼，代表上一次的結果不是「刪碼」；再看未授權紀錄（UNAUTHORIZED_KEY）：
+	 * - 有這組碼的未授權紀錄 → 上一次是 CloudServer 判定的過期／停用（保留碼）→ 維持未授權
+	 * - 沒有 → 上一次是已啟用 → 維持已啟用
+	 *
+	 * @param array{code: string, post_status: string, expire_date: string, type: string, product_slug: string, product_name: string} $default_lc 預設 lc，見 get_default_lc()
+	 * @param string                                                                                                                  $saved_code 已存的授權碼（不可為空）
+	 * @return array{code: string, post_status: string, expire_date: string, type: string, product_slug: string, product_name: string, unauthorized_reason?: string}
+	 */
+	public static function get_last_known_lc( array $default_lc, string $saved_code ): array {
+		$lc         = $default_lc;
+		$lc['code'] = $saved_code;
+
+		$reason = self::get_unauthorized_reason($lc['product_slug'], $saved_code);
+		if (null !== $reason) {
+			$lc['post_status']         = self::RETAINED_REASONS[ $reason ] ?? 'unauthorized';
+			$lc['unauthorized_reason'] = $reason;
+			return $lc;
+		}
+
+		$lc['post_status'] = 'activated';
+		return $lc;
+	}
+
+	/**
+	 * 快取不存在時，依已存的授權碼與未授權紀錄判斷是否視為已啟用（見 get_last_known_lc()）
+	 *
+	 * @param string $product_slug 產品 slug
+	 * @return bool 有已存的授權碼、且沒有這組碼的未授權紀錄
+	 */
+	private static function is_last_known_activated( string $product_slug ): bool {
+		$saved_code = self::get_saved_code($product_slug);
+		if ('' === $saved_code) {
+			return false;
+		}
+		return null === self::get_unauthorized_reason($product_slug, $saved_code);
+	}
+
+	/**
+	 * 取得系統檢查的鎖（同一個產品同一時間只有一個請求會打 activate）
+	 *
+	 * 用 INSERT IGNORE 直接寫 options 表，不經過 get_option / object cache，兩個請求不會同時拿到；
+	 * 鎖已過期（拿到鎖的請求中斷、沒有釋放）時，以條件式 UPDATE 接手，同樣只有一個請求會成功
+	 *
+	 * @param string $product_slug 產品 slug
+	 * @return bool 是否拿到鎖
+	 */
+	public static function acquire_check_lock( string $product_slug ): bool {
+		global $wpdb;
+		$lock_name  = self::CHECK_LOCK_PREFIX . $product_slug;
+		$now        = time();
+		$expires_at = (string) ( $now + self::CHECK_LOCK_TTL );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$inserted = $wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO `{$wpdb->options}` ( `option_name`, `option_value`, `autoload` ) VALUES ( %s, %s, 'no' )", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$lock_name,
+				$expires_at
+			)
+		);
+		if ($inserted) {
+			return true;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$current = $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT `option_value` FROM `{$wpdb->options}` WHERE `option_name` = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$lock_name
+			)
+		);
+		if (null === $current) {
+			// 剛好被釋放：再試一次就好，失敗就讓給別的請求
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			return (bool) $wpdb->query(
+				$wpdb->prepare(
+					"INSERT IGNORE INTO `{$wpdb->options}` ( `option_name`, `option_value`, `autoload` ) VALUES ( %s, %s, 'no' )", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+					$lock_name,
+					$expires_at
+				)
+			);
+		}
+
+		if ( (int) $current > $now) {
+			return false;
+		}
+
+		// 鎖已過期 → 接手；條件式 UPDATE 確保同時接手的請求只有一個成功
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		return (bool) $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE `{$wpdb->options}` SET `option_value` = %s WHERE `option_name` = %s AND `option_value` = %s", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+				$expires_at,
+				$lock_name,
+				(string) $current
+			)
+		);
+	}
+
+	/**
+	 * 釋放系統檢查的鎖
+	 *
+	 * @param string $product_slug 產品 slug
+	 * @return void
+	 */
+	public static function release_check_lock( string $product_slug ): void {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$wpdb->delete(
+			$wpdb->options,
+			[
+				'option_name' => self::CHECK_LOCK_PREFIX . $product_slug,
+			]
+		);
 	}
 
 	/**
@@ -181,7 +352,8 @@ class Base {
 			}
 
 			return $lc_status;
-		} catch ( \Exception $e ) {
+		} catch ( \Throwable $e ) { // JsAesPhp 對格式錯誤的值丟的是 \Error，不是 \Exception
+			// 解不開不是 CloudServer 的判定，呼叫端會當成快取不存在
 			\J7\WpUtils\Classes\WC::log(
 					[
 						'getMessage' => $e->getMessage(),
@@ -401,7 +573,7 @@ class Base {
 	 * - 帶來的 code 與本站已存的授權碼相同 → 刪除授權碼與快取（與舊版相同）
 	 *   授權碼被釋出成「可用」時，CloudServer 的 activate 會把可用的碼綁到請求的網域，
 	 *   若只清快取，下一次系統檢查就會把剛釋出的碼重新綁回本站，所以必須刪
-	 * - 沒帶 code、code 不符，或本站沒有已存的碼 → 只清快取，強制下次重新檢查，由 CloudServer 判定
+	 * - 沒帶 code、code 不符，或本站沒有已存的碼 → 只清快取（有頻率限制，見 clear_lc_cache_unverified()），強制下次重新檢查，由 CloudServer 判定
 	 *
 	 * ⚠️ 前提：CloudServer（power-partner-server）已全面在 invalidate 帶 code。
 	 * 舊版 CloudServer 不帶 code，對它來說釋出授權碼後舊站只會清快取，下一次系統檢查就把碼重新綁回自己
@@ -418,13 +590,13 @@ class Base {
 	 */
 	public static function invalidate( string $product_slug, string $code, string $status = '' ): bool {
 		if ('' === $code) {
-			return self::clear_lc_cache($product_slug);
+			return self::clear_lc_cache_unverified($product_slug);
 		}
 
 		$saved_code = self::get_saved_code($product_slug);
 
 		if ('' === $saved_code) {
-			return self::clear_lc_cache($product_slug);
+			return self::clear_lc_cache_unverified($product_slug);
 		}
 
 		if (\hash_equals($saved_code, $code)) {
@@ -445,6 +617,25 @@ class Base {
 				'ip'           => \sanitize_text_field( \wp_unslash( (string) ( $_SERVER['REMOTE_ADDR'] ?? '' ) ) ), // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotValidated
 			]
 		);
+		return self::clear_lc_cache_unverified($product_slug);
+	}
+
+	/**
+	 * 匿名、未以授權碼驗證的 lc/invalidate（沒帶 code、code 不符、本站沒有碼）清快取，並限制頻率
+	 *
+	 * 舊版 CloudServer 呼叫 invalidate 時只帶 product_slug，所以「沒帶 code 就清快取」必須保留（否則舊版 CloudServer 的通知全部失效）。
+	 * 清快取本身不會讓授權掉（ia() 會沿用上一次已知的狀態，見 get_last_known_lc()），但每清一次本站就會重打一次授權 API，
+	 * 所以每個產品每 UNVERIFIED_INVALIDATE_INTERVAL 秒最多清一次，避免被拿來反覆觸發
+	 *
+	 * @param string $product_slug 產品 slug
+	 * @return bool 快取是否刪除成功；被頻率限制擋下時為 false
+	 */
+	private static function clear_lc_cache_unverified( string $product_slug ): bool {
+		$throttle_key = self::UNVERIFIED_INVALIDATE_THROTTLE_PREFIX . \md5($product_slug);
+		if (false !== \get_transient($throttle_key)) {
+			return false;
+		}
+		\set_transient($throttle_key, time(), self::UNVERIFIED_INVALIDATE_INTERVAL);
 		return self::clear_lc_cache($product_slug);
 	}
 
@@ -540,16 +731,26 @@ class Base {
 
 		$body = \wp_remote_retrieve_body($response);
 
-		/**
-		 * @var array{id: int, post_status: string, code: string, type: string, expire_date: int, domain: string, product_id: int, product_slug: string, product_name: string}|array{code: string, message: string, data: array{status: int}} $data 成功|失敗
-		 */
-		$data = General::json_parse($body, []);
+		// body 不一定是 CloudServer 的 JSON（WAF / CDN / proxy 的 HTML 頁會解析成 null），下面每一步都要先檢查型別
+		/** @var mixed $data */
+		$data    = General::json_parse($body, []);
+		$message = is_array($data) && isset($data['message']) && \is_string($data['message']) ? $data['message'] : 'unknown error';
 
 		// get header status code
-		$status_code = \wp_remote_retrieve_response_code($response);
+		$status_code = (int) \wp_remote_retrieve_response_code($response);
 
 		if (200 === $status_code) {
-			// @phpstan-ignore-next-line
+			// 200 但 body 不是授權碼（例如 proxy / 主機商的維護頁、驗證頁）→ 不是 CloudServer 的回應，當成暫時性錯誤
+			if (!is_array($data) || !isset($data['code'], $data['post_status']) || !\is_string($data['code']) || '' === $data['code'] || !\is_string($data['post_status'])) {
+				throw new \Exception('授權伺服器回應格式錯誤', 200);
+			}
+			if (!isset($data['product_slug']) || !\is_string($data['product_slug']) || '' === $data['product_slug']) {
+				$data['product_slug'] = $product_slug;
+			}
+			$data['product_name'] = isset($data['product_name']) && \is_string($data['product_name']) ? $data['product_name'] : '';
+			$data['type']         = isset($data['type']) && \is_string($data['type']) ? $data['type'] : '';
+			$data['expire_date']  = isset($data['expire_date']) && ( \is_int($data['expire_date']) || \is_string($data['expire_date']) ) ? $data['expire_date'] : '';
+			/** @var array{id: int, post_status: string, code: string, type: string, expire_date: int, domain: string, product_id: int, product_slug: string, product_name: string} $data 已檢查過必要欄位 */
 			self::set_lc_transient($data);
 			// 啟用成功，之前若因過期／停用而保留碼、標記未授權，到這裡就恢復了
 			self::clear_unauthorized($product_slug);
@@ -559,31 +760,48 @@ class Base {
 		// 只有「CloudServer 判定授權碼無效」的 401 才回 WP_Error，其他都直接 throw
 		// 因為後續處理中 WP_Error 會掉授權，其他種類 throw 會維持原本狀態
 		//
-		// 401 有兩種來源，靠 body 有沒有 `code` 區分：
-		// - CloudServer 的授權判定（碼無效、狀態不可啟用、網域不符）→ body 只有 `message`
+		// 401 有三種來源：
+		// - CloudServer 的授權判定（碼無效、狀態不可啟用、網域不符）→ JSON body `{ message[, reason] }`，沒有 `code`
 		// - WP REST 的認證／權限錯誤（rest_forbidden、incorrect_password…）→ body 帶 `code`
-		// 後者與授權碼本身無關，CloudServer 撤銷或更換 API 憑證時每個站都會同時收到；
-		// 若照舊當成「授權無效」，所有站會在下一次系統檢查時一起掉授權、要手動重輸授權碼
-		if (401 === $status_code && !empty($data['code'])) {
-			throw new \Exception($data['message'] ?? 'unknown error', $status_code); // @phpstan-ignore-line
+		// - WAF / CDN / proxy / Basic Auth 擋下來的頁面 → 不是 JSON 物件，或沒有 message
+		// 後兩者與授權碼本身無關（請求根本沒到 CloudServer 的授權判定），CloudServer 撤銷憑證、防火牆誤擋時每個站都會同時收到；
+		// 若當成「授權無效」，所有站會在下一次系統檢查時一起掉授權、要手動重輸授權碼
+		if (401 === $status_code && !self::is_cloud_server_verdict($data)) {
+			throw new \Exception($message, 401);
 		}
 
 		// 新版 CloudServer 在 body 帶 reason（not_found、status_expired、bound_elsewhere…），放在 WP_Error 的 data
 		// 讓 get_lc_array() 決定要保留還是刪除授權碼；舊版 CloudServer 沒有 reason，reason 為空字串（照舊刪碼）
 		if (401 === $status_code) {
-			/** @var mixed $reason */
-			$reason = $data['reason'] ?? ''; // @phpstan-ignore-line
+			$reason = is_array($data) && isset($data['reason']) && \is_string($data['reason']) ? $data['reason'] : '';
 			return new \WP_Error(
 				$status_code,
-				$data['message'] ?? 'unknown error',
+				$message,
 				[
 					'status' => $status_code,
-					'reason' => \is_string($reason) ? $reason : '',
+					'reason' => $reason,
 				]
 			);
 		}
 
-		throw new \Exception($data['message'] ?? 'unknown error', $status_code); // @phpstan-ignore-line
+		throw new \Exception($message, $status_code);
+	}
+
+	/**
+	 * 判斷 activate 的 401 body 是否為 CloudServer 的授權判定
+	 *
+	 * CloudServer（新舊版皆同）判定授權失敗時回 401 + JSON `{ message[, reason] }`，不帶 `code`。
+	 * 帶 `code` 的是 WP REST 的認證／權限錯誤；不是 JSON、不是物件、沒有 message 的，多半是 WAF / CDN / proxy 的頁面，
+	 * 兩者都不是授權判定
+	 *
+	 * @param mixed $data json_parse 後的 body
+	 * @return bool
+	 */
+	private static function is_cloud_server_verdict( mixed $data ): bool {
+		if (!is_array($data) || !empty($data['code'])) {
+			return false;
+		}
+		return isset($data['message']) && \is_string($data['message']);
 	}
 
 	/**
@@ -674,6 +892,13 @@ class Base {
 	}
 
 	/**
+	 * 產品是否已授權
+	 *
+	 * 依賴外掛在 plugins_loaded（PluginTrait::check_required_plugins，預設 priority 10）就會呼叫，
+	 * 早於重新檢查授權的 Bootstrap::check_lc_array（priority 999）。所以快取不存在時不能直接判未授權（issue #17：
+	 * 快取一過期，那一個請求的依賴外掛就整個不載入，REST 404、後台 500），改成沿用上一次已知的狀態（見 get_last_known_lc()），
+	 * 由同一個請求稍後的 check_lc_array 重新向 CloudServer 確認並寫回快取
+	 *
 	 * @param string $product_slug 產品 key
 	 * @return bool ia
 	 */
@@ -683,13 +908,12 @@ class Base {
 		if (false !== $lc_string) {
 			$lc = self::decode( (string) $lc_string);
 
-			if (!is_array($lc)) {
-				return false;
+			if (is_array($lc)) {
+				return 'activated' === ( $lc['post_status'] ?? '' ); // @phpstan-ignore-line
 			}
-			if ('activated' === ( $lc['post_status'] ?? '' )) { // @phpstan-ignore-line
-				return true;
-			}
+			// 解不開不是 CloudServer 的判定，當成快取不存在
 		}
-		return false;
+
+		return self::is_last_known_activated($product_slug);
 	}
 }
