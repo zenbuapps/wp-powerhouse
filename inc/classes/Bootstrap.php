@@ -94,7 +94,7 @@ final class Bootstrap {
 			[ 'jquery' ],
 			Plugin::$version,
 			[
-				'in-footer' => true,
+				'in_footer' => true,
 				'strategy'  => 'async',
 			]
 			);
