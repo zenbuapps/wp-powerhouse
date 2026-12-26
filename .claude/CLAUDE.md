@@ -55,6 +55,7 @@ J7\Powerhouse\
 │   ├── Report\Revenue\V2Api        # Revenue report
 │   ├── Order\Core\V2Api            # WooCommerce Order CRUD
 │   ├── Product\Core\V2Api          # WooCommerce Product CRUD + variations
+│   ├── Product\Core\ActivePrice    # 特價失效時讀取當下回到原價（不寫 DB；讀取路徑禁止 save）
 │   ├── ProductAttribute\Core\V2Api # Product attribute management
 │   ├── Subscription\Core\Loader    # WC Subscriptions integration
 │   ├── Woocommerce\Core\V2Api      # WC countries/settings

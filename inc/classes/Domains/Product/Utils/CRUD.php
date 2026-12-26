@@ -76,27 +76,14 @@ abstract class CRUD {
 	/**
 	 * 取得產品價格 HTML。
 	 *
+	 * 只讀取，不寫資料庫。特價到期後回到原價由 Product\Core\ActivePrice 在取價時處理。
+	 *
 	 * @param \WC_Product $product WooCommerce 產品實例。
 	 *
 	 * @return string 產品價格的 HTML 字串。
 	 */
 	public static function get_price_html( \WC_Product $product ): string {
 		$product_type = $product->get_type();
-
-		/**
-		 * ▼ 強制刷新價格
-		 * Woocommerce 的折價天數邏輯預設是用天數來判斷
-		 * 即使資料是儲存成 timestamp 但倒數計時到的時候
-		 * 價格並不會刷新回原價
-		 */
-		if (!$product->is_on_sale()) {
-			\update_post_meta($product->get_id(), '_price', $product->get_regular_price());
-			$product->save();
-			$refreshed_product = \wc_get_product($product->get_id());
-			if ($refreshed_product) {
-				$product = $refreshed_product;
-			}
-		}
 
 		return match ($product_type) {
 			'subscription' => Subscription::get_price_html($product),
