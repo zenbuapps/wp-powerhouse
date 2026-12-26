@@ -27,6 +27,7 @@ final class Loader {
 		if ( class_exists( '\WooCommerce' ) ) {
 			Woocommerce\Core\V2Api::instance();
 			Product\Core\V2Api::instance();
+			Product\Core\ActivePrice::instance();
 			ProductAttribute\Core\V2Api::instance();
 			Copy\Core\V2Api::instance();
 			Limit\Core\V2Api::instance();
